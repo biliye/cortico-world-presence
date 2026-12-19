@@ -178,14 +178,12 @@ function Invoke-Capture($cmd) {
     $ok = [PresenceCap]::PrintWindow($h, $hdc, 2)
     $g.ReleaseHdc($hdc)
     $g.Dispose()
-    if ($ok) {
-      $via = 'printwindow'
-    } else {
+    if (-not $ok) {
       $src.Dispose()
-      $src = $null
+      throw '指定窗口无法提供画面，未改截桌面。'
     }
-  }
-  if ($null -eq $src) {
+    $via = 'printwindow'
+  } else {
     $src = New-Object System.Drawing.Bitmap -ArgumentList $rect.w, $rect.h
     $g = [System.Drawing.Graphics]::FromImage($src)
     [void]$g.CopyFromScreen($rect.x, $rect.y, 0, 0, (New-Object System.Drawing.Size -ArgumentList $rect.w, $rect.h))

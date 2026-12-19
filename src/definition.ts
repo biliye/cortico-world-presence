@@ -41,8 +41,8 @@ export const PRESENCE: WorldDefinition<PresenceConfigSection> = {
   describe: {
     tools: describeTools(PRESENCE_TOOL_DECLS, {
       presence_windows: {
-        zh: '看窗口清单与在场状态；timeline 翻阅已结账的逐段记录，在压缩挡下还顺手结一次账。',
-        en: 'Lists windows with foreground/idle state; view=timeline reads settled per-segment records and settles the digest period.',
+        zh: '默认看窗口与在场状态，在压缩挡下结账；timeline 只翻阅旧记录。',
+        en: 'Lists windows and foreground/idle state, settling the digest period by default; timeline only reads saved records.',
       },
       presence_screenshot: {
         zh: '截一张图（区域优先，其次窗口，再按 target）；量坐标时用 grid，想少干扰就 cursor:false。',
@@ -55,7 +55,7 @@ export const PRESENCE: WorldDefinition<PresenceConfigSection> = {
     }),
     events: [
       { type: 'presence.down', description: { zh: '眼睛坏了：传感器起不来或中途退出，她需要知道现在看不见桌面。', en: 'The sensor failed to start or died; the desktop is no longer being watched.' } },
-      { type: 'presence.away', description: { zh: '他离开电脑前了（只投、不叫醒；时长从最后一次键鼠输入算）。', en: 'He stepped away from the machine; delivered without waking, timed from the last input.' } },
+      { type: 'presence.away', description: { zh: '键鼠空闲达到阈值（只投、不叫醒；时长从最后一次输入算）。', en: 'Input inactivity reached the away threshold, timed from the last input; does not wake.' } },
       { type: 'presence.back', description: { zh: '他回来了（离开够久才叫醒，门槛是 backWakeAfterMs）。', en: 'He came back; wakes only when the absence passed backWakeAfterMs.' } },
       { type: 'presence.switched', description: { zh: '前台窗口换了一个，或本次运行第一次见到某个程序。', en: 'The foreground window changed, or a program was seen for the first time this run.' } },
       { type: 'presence.digest', description: { zh: '压缩挡到点结账：这一周期的窗口停留与切换折成一份摘要，不叫醒。', en: 'One digest period settled into a compact summary; does not wake.' } },

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { dryMountWorld } from 'cortico/extensions/dry-mount.ts';
 import type { ScreenshotResult, ScreenshotTarget, ScreenInfo, WindowInfo } from '../src/capture.ts';
 import { PRESENCE_DEFAULTS, type PresenceConfigSection } from '../src/config.ts';
 import { PRESENCE } from '../src/definition.ts';
+import manifest from '../describe.json';
 import { clock } from '../src/digest.ts';
 import type { PresenceSensor, SensorExit, SensorTick, SensorWindow } from '../src/sensor.ts';
 import { PresenceWorld, type PresenceWorldOptions } from '../src/world.ts';
@@ -136,6 +137,14 @@ describe('Presence World', () => {
   it('干装载不报失败：装载器会接受它', async () => {
     const report = await dryMountWorld(PRESENCE, { scratchDir });
     expect(report.failures).toEqual([]);
+  });
+
+  it('市场自描述与实际工具契约、环境提示词一致', () => {
+    expect(manifest.tools).toEqual(PRESENCE.describe?.tools);
+    expect(manifest.events).toEqual(PRESENCE.describe?.events);
+    expect(manifest.prompts[0]?.content).toBe(
+      readFileSync(new URL('../src/ENV_PROMPT.md', import.meta.url), 'utf8'),
+    );
   });
 
   it('暴露三个工具：看窗口、截图、投递姿势', () => {
@@ -285,7 +294,7 @@ describe('Presence World', () => {
     expect(out.text).toContain('当前模型配置不吃图'); // FakeHost 的 modelFacts.accepts 恒为 false
     // 图是临时的这件事必须在回执里说破
     expect(out.text).toContain('临时的');
-    expect(out.text).toContain('写成文字');
+    expect(out.text).toContain('文字不会移除图片');
   });
 
   it('presence_screenshot：JPEG 走 image/jpeg，回执里说明压过；第 2 张起提到更省的窗口列表', async () => {
@@ -515,6 +524,43 @@ describe('Presence World', () => {
     expect(out.failed).toBe(true);
   });
 
+  it('传感器故障时结束本期，之后不把最后一个窗口继续记为前台', async () => {
+    vi.useFakeTimers();
+    const { world, host, sensor } = build();
+    try {
+      await world.start(host);
+      sensor.tick(100, WIN_A);
+      await vi.advanceTimersByTimeAsync(10_000);
+      sensor.exit({ code: 1 });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await world.stop();
+      expect(host.events.map(e => e.type)).toEqual(['presence.digest', 'presence.down']);
+      expect(host.pushOpts[0]?.trigger).toBe('piggyback');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('同一实例停止再启动后恢复默认周期，清空历史和已见程序', async () => {
+    const { world, host, sensor, tools } = build();
+    try {
+      await world.start(host);
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      await call(tools.presence_set_mode, { mode: 'off', minutes: 3 });
+      await world.stop();
+      await world.start(host);
+      expect((await call(tools.presence_set_mode, { mode: 'digest', minutes: 20 })).text).toContain('没动');
+      expect((await call(tools.presence_windows, { view: 'timeline' })).failed).toBe(true);
+      await call(tools.presence_set_mode, { mode: 'off' });
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      expect(host.events.filter(e => e.type === 'presence.switched')).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it('set_mode 是运行态：切到 call 把攒的立即投出（flush），再切回来改走攒批', async () => {
     const { world, host, sensor, tools } = build();
     await world.start(host);
@@ -528,6 +574,90 @@ describe('Presence World', () => {
     const back = await call(tools.presence_set_mode, { mode: 'ambient' });
     expect(back.text).toContain('已切到 ambient');
     expect(host.events).toHaveLength(1); // 没多投
+  });
+
+  it('切到 ambient 时，未投出的 call 批会不叫醒地交回，不会一直留在内存', async () => {
+    vi.useFakeTimers();
+    const { world, host, sensor, tools } = build();
+    try {
+      await world.start(host);
+      await call(tools.presence_set_mode, { mode: 'call' });
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      await call(tools.presence_set_mode, { mode: 'ambient' });
+      expect(host.events.map((e) => e.type)).toEqual(['presence.activity']);
+      expect(host.pushOpts[0]?.trigger).toBe('piggyback');
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(host.events).toHaveLength(1);
+    } finally {
+      await world.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('拒绝超出定时器范围的摘要周期，不改当前配置', async () => {
+    const { world, host, tools } = build();
+    try {
+      await world.start(host);
+      const out = await call(tools.presence_set_mode, { mode: 'digest', minutes: 40_000 });
+      expect(out.failed).toBe(true);
+      const same = await call(tools.presence_set_mode, { mode: 'digest', minutes: 20 });
+      expect(same.text).toContain('没动');
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('off 不把本次运行在其他档已见过的应用误报成首次出现', async () => {
+    const { world, host, sensor, tools } = build();
+    try {
+      await world.start(host);
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B); // digest 中已见过 code
+      await call(tools.presence_set_mode, { mode: 'off' });
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      expect(host.events.filter((e) => e.type === 'presence.switched')).toHaveLength(0);
+      sensor.tick(100, WIN_C);
+      expect(host.events.filter((e) => e.type === 'presence.switched')).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('指定 hwnd 时拒收助手返回的桌面抓屏，不附图', async () => {
+    const { world, host, tools } = build({
+      capture: async () => ({
+        bytes: pngBytes(), format: 'png', width: 800, height: 600,
+        captured: { x: 0, y: 0, width: 800, height: 600 },
+        downscaled: false, via: 'screen', grid: null,
+        cursor: { x: 0, y: 0, draw: 'hidden' }, title: '测试窗口',
+      }),
+    });
+    try {
+      await world.start(host);
+      const out = await call(tools.presence_screenshot, { hwnd: WIN_B.hwnd });
+      expect(out.failed).toBe(true);
+      expect(out.blobs).toBeUndefined();
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('错误的截图目标不会退回前台或全屏', async () => {
+    const { world, host, tools, calls } = build();
+    try {
+      await world.start(host);
+      for (const args of [
+        { x: 32, target: 'full' }, { hwnd: -1, target: 'full' },
+        { hwnd: 2.5 }, { target: 'desktop' }, { width: 100, height: 100, x: 'oops' },
+      ]) {
+        expect((await call(tools.presence_screenshot, args)).failed).toBe(true);
+      }
+      expect(calls.captures).toEqual([]);
+    } finally {
+      await world.stop();
+    }
   });
 
   it('重复 set_mode 不动、不投', async () => {
