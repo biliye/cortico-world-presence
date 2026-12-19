@@ -524,6 +524,43 @@ describe('Presence World', () => {
     expect(out.failed).toBe(true);
   });
 
+  it('传感器故障时结束本期，之后不把最后一个窗口继续记为前台', async () => {
+    vi.useFakeTimers();
+    const { world, host, sensor } = build();
+    try {
+      await world.start(host);
+      sensor.tick(100, WIN_A);
+      await vi.advanceTimersByTimeAsync(10_000);
+      sensor.exit({ code: 1 });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await world.stop();
+      expect(host.events.map(e => e.type)).toEqual(['presence.digest', 'presence.down']);
+      expect(host.pushOpts[0]?.trigger).toBe('piggyback');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('同一实例停止再启动后恢复默认周期，清空历史和已见程序', async () => {
+    const { world, host, sensor, tools } = build();
+    try {
+      await world.start(host);
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      await call(tools.presence_set_mode, { mode: 'off', minutes: 3 });
+      await world.stop();
+      await world.start(host);
+      expect((await call(tools.presence_set_mode, { mode: 'digest', minutes: 20 })).text).toContain('没动');
+      expect((await call(tools.presence_windows, { view: 'timeline' })).failed).toBe(true);
+      await call(tools.presence_set_mode, { mode: 'off' });
+      sensor.tick(100, WIN_A);
+      sensor.tick(100, WIN_B);
+      expect(host.events.filter(e => e.type === 'presence.switched')).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it('set_mode 是运行态：切到 call 把攒的立即投出（flush），再切回来改走攒批', async () => {
     const { world, host, sensor, tools } = build();
     await world.start(host);
@@ -583,6 +620,25 @@ describe('Presence World', () => {
       expect(host.events.filter((e) => e.type === 'presence.switched')).toHaveLength(0);
       sensor.tick(100, WIN_C);
       expect(host.events.filter((e) => e.type === 'presence.switched')).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('指定 hwnd 时拒收助手返回的桌面抓屏，不附图', async () => {
+    const { world, host, tools } = build({
+      capture: async () => ({
+        bytes: pngBytes(), format: 'png', width: 800, height: 600,
+        captured: { x: 0, y: 0, width: 800, height: 600 },
+        downscaled: false, via: 'screen', grid: null,
+        cursor: { x: 0, y: 0, draw: 'hidden' }, title: '测试窗口',
+      }),
+    });
+    try {
+      await world.start(host);
+      const out = await call(tools.presence_screenshot, { hwnd: WIN_B.hwnd });
+      expect(out.failed).toBe(true);
+      expect(out.blobs).toBeUndefined();
     } finally {
       await world.stop();
     }

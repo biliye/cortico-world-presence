@@ -208,7 +208,9 @@ export class PresenceWorld implements World {
         ? this.opts.spawnSensor(pollMs)
         : spawnSensor(pollMs);
       this.sensor = sensor;
-      sensor.onTick((tick) => this.onTick(tick));
+      sensor.onTick((tick) => {
+        if (this.sensor === sensor) this.onTick(tick);
+      });
       sensor.onExit((info) => {
         if (this.sensor !== sensor) return; // 是我们自己停的
         this.onSensorDown(
@@ -251,6 +253,14 @@ export class PresenceWorld implements World {
     // off 挡不投，也不留：账本只是「她问就给」的留档，收摊时不该突然冒一条。
     this.ledger = [];
     this.ledgerStartMs = 0;
+    this.delivery = 'digest';
+    this.digestMinutes = DIGEST_DEFAULT_MINUTES;
+    this.snapshots = [];
+    this.seenExe.clear();
+    this.regionHashes.clear();
+    this.shotCount = 0;
+    this.switchCount = 0;
+    this.lastPeekAt = 0;
     this.state = 'idle';
     this.current = null;
     this.idleMs = -1;
@@ -433,6 +443,7 @@ export class PresenceWorld implements World {
 
   private armDigestTimer(): void {
     this.clearDigestTimer();
+    if (this.state !== 'watching') return;
     const ms = Math.max(1000, Math.round(this.digestMinutes * 60_000));
     this.digestTimer = setTimeout(() => {
       this.digestTimer = null;
@@ -451,6 +462,13 @@ export class PresenceWorld implements World {
     this.sensor = null;
     this.state = 'failed';
     this.lastError = message;
+    // 只结算到故障时刻，避免把最后一次采样当成后续的持续停留。
+    if (this.delivery === 'digest') void this.flushDigest('piggyback');
+    if (this.delivery === 'off') this.takeLedger(Date.now());
+    this.ledgerStartMs = 0;
+    this.current = null;
+    this.idleMs = -1;
+    this.away = false;
     log.warn(message);
     void this.emit('presence.down', `不再看了：${message}。重启本 World 可以重开。`);
   }
@@ -652,6 +670,9 @@ export class PresenceWorld implements World {
     try {
       const capture = this.opts.capture ?? ((t: ScreenshotTarget, o?: CaptureOptions) => captureScreenshot(t, CAPTURE_TIMEOUT_MS, o));
       result = await capture(target, options);
+      if (target.target === 'window' && result.via !== 'printwindow') {
+        return fail('指定窗口没有返回自身画面，已丢弃桌面抓屏。');
+      }
     } catch (err) {
       return fail(`截不了：${describe(err)}。可先用 presence_windows 核对目标，不要自动扩大截图范围。`);
     }
