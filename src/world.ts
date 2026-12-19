@@ -35,7 +35,6 @@ import type {
   ToolCallContext,
   ToolDef,
   ToolOutcome,
-  ToolSpec,
   TriggerMode,
   World,
   WorldWebUiDecl,
@@ -51,7 +50,6 @@ import {
   describeShotCursor,
   describeShotGeometry,
   listWindows,
-  parseRegion,
   stopCaptureHost,
   type CaptureOptions,
   type Rect,
@@ -62,6 +60,10 @@ import {
 import { PRESENCE_CONFIG_GROUP, type PresenceConfigSection } from './config.ts';
 import { clock, fmtDuration, renderCompactDigest, renderSegmentLines, type DigestSegment, type DigestSnapshot } from './digest.ts';
 import { spawnSensor, type PresenceSensor, type SensorTick, type SensorWindow } from './sensor.ts';
+import { parseScreenshotRequest } from './screenshot-request.ts';
+import { MAX_DIGEST_MINUTES, MIN_DIGEST_MINUTES, SCREENSHOT_DECL, SET_MODE_DECL, WINDOWS_DECL } from './tool-specs.ts';
+
+export { PRESENCE_TOOL_DECLS } from './tool-specs.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 
@@ -83,88 +85,6 @@ const MIN_POLL_MS = 2000;
 const WINDOW_RECEIPT_CAP = 40;
 /** 截图一次性进程的超时。 */
 const CAPTURE_TIMEOUT_MS = 20000;
-
-/**
- * 三个工具的静态声明。发给模型的字段（description / parameters / tags）与实例方法共用同一份常量，
- * 这样自描述（`describe`）和真发出去的那份不会各说各话；`handler` 留在方法里。
- */
-const WINDOWS_DECL: ToolSpec = {
-  name: 'presence_windows',
-  description:
-    'List up to 40 windows with geometry and latest polled foreground/idle state. In digest/off, settle a compact summary (digest restarts its period); other modes drain pending activity. view=timeline reads saved raw segments without listing windows, clearing activity or resetting timers. Keeps the last 8 settlements in memory; restart loses them.',
-  tags: ['read'],
-  parameters: {
-    type: 'object', additionalProperties: false,
-    properties: {
-      view: { type: 'string', enum: ['summary', 'timeline'], description: '默认 summary；timeline 读取已结账的逐段记录。' },
-      snapshot: { type: 'string', description: '仅 timeline：摘要中的记录编号，省略取最近一次。' },
-      offset: { type: 'integer', minimum: 0, description: '仅 timeline：从第几段开始（从 0 起），默认 0。' },
-      limit: { type: 'integer', minimum: 1, maximum: 100, description: '仅 timeline：每页段数，默认 40。' },
-    },
-  },
-};
-
-const SCREENSHOT_DECL: ToolSpec = {
-  name: 'presence_screenshot',
-  description:
-    'Attach a PNG/JPEG screenshot. Priority: region (width + height, optional x/y) > hwnd > target. Use window rectangles to frame a small area; long edges over 1600px are downscaled. Receipt reports captured bounds, coordinate mapping and cursor status.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      x: { type: 'integer', description: '区域左上 x，虚拟桌面物理像素，默认 0。' },
-      y: { type: 'integer', description: '区域左上 y，同一坐标系，默认 0，可为负数。' },
-      width: { type: 'integer', description: '区域宽，物理像素，至少 16；须同时给 height。' },
-      height: { type: 'integer', description: '区域高，物理像素，至少 16；须同时给 width。' },
-      hwnd: {
-        type: 'integer',
-        description: '已知的正整数窗口句柄，截整个窗口；区域优先。',
-      },
-      target: {
-        type: 'string',
-        enum: ['foreground', 'full'],
-        description: 'foreground：前台窗口（默认）；full：全部显示器。',
-      },
-      grid: {
-        type: 'boolean',
-        description:
-          '叠加标有桌面坐标的格线，默认 false；量坐标时使用。',
-      },
-      cursor: {
-        type: 'boolean',
-        description:
-          '默认 true，叠加系统光标；false 可减少遮字或比图干扰，仍报告可读到的光标坐标。',
-      },
-    },
-  },
-};
-
-const SET_MODE_DECL: ToolSpec = {
-  name: 'presence_set_mode',
-  description:
-    'Set delivery mode (see Presence environment rules). Runtime-only; restart resets to digest with a 20-minute period. Away never wakes you; back wakes you only when the absence was long enough (never in ambient). off keeps the sensor and tools available.',
-  tags: ['act'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      mode: {
-        type: 'string',
-        enum: ['call', 'ambient', 'digest', 'off'],
-        description:
-          'digest：周期摘要；ambient：攒批；call：窗口变化叫醒；off：窗口留档，仅首次见到的程序另报一行。',
-      },
-      minutes: {
-        type: 'number',
-        description: 'digest 周期分钟数，正数，可为小数；省略沿用当前值（初始 20）。',
-      },
-    },
-    required: ['mode'],
-  },
-};
-
-export const PRESENCE_TOOL_DECLS: readonly ToolSpec[] = [WINDOWS_DECL, SCREENSHOT_DECL, SET_MODE_DECL];
 
 export interface PresenceWorldOptions {
   /** `worlds.presence` 的活引用：热改的键（awayAfterMs）现读即生效。 */
@@ -215,7 +135,7 @@ export class PresenceWorld implements World {
   /** 压缩挡的周期计时器与当前周期长度（分钟）。 */
   private digestTimer: ReturnType<typeof setTimeout> | null = null;
   private digestMinutes = DIGEST_DEFAULT_MINUTES;
-  /** 关闭挡的「见过」集合：本次运行报过一行窗口切换的程序名（按程序名去重，重启清零）。 */
+  /** 所有挡位都记录观察过的程序；仅 off 使用它决定是否报首次出现。 */
   private seenExe = new Set<string>();
   /** call 模式下等合并的变化行。 */
   private pendingSwitchLines: string[] = [];
@@ -288,7 +208,7 @@ export class PresenceWorld implements World {
         ? this.opts.spawnSensor(pollMs)
         : spawnSensor(pollMs);
       this.sensor = sensor;
-      sensor.onTick((tick) => this.onTick(tick, log));
+      sensor.onTick((tick) => this.onTick(tick));
       sensor.onExit((info) => {
         if (this.sensor !== sensor) return; // 是我们自己停的
         this.onSensorDown(
@@ -340,7 +260,7 @@ export class PresenceWorld implements World {
 
   // ——— 采样 → 语义 ———
 
-  private onTick(tick: SensorTick, log: Logger): void {
+  private onTick(tick: SensorTick): void {
     if (this.state !== 'watching') return;
     const now = Date.now();
     this.idleMs = tick.idleMs;
@@ -369,8 +289,14 @@ export class PresenceWorld implements World {
       this.currentSinceMs = now;
       return;
     }
+    const key = exeKey(cur);
+    const fresh = key !== '' && !this.seenExe.has(key);
+    if (key) this.seenExe.add(key);
     const prev = this.current;
-    if (prev && sameWindow(cur, prev)) return;
+    if (prev && sameWindow(cur, prev)) {
+      this.current = cur; // 元数据（如刚查到的进程名）更新，不算切换。
+      return;
+    }
     const dwellMs = prev ? now - this.currentSinceMs : 0;
     // digest / off 两挡走账本：刚结束的这段先封口（起点不早于进挡那一刻）。
     if (prev && (this.delivery === 'digest' || this.delivery === 'off')) {
@@ -381,9 +307,7 @@ export class PresenceWorld implements World {
     this.currentSinceMs = now;
     if (prev) {
       this.switchCount += 1;
-      this.onSwitch(cur, prev, dwellMs, now, log);
-    } else {
-      this.seenExe.add(exeKey(cur)); // 第一眼收养：它也算「见过」，切回来时不该算新
+      this.onSwitch(cur, prev, dwellMs, now, fresh);
     }
   }
 
@@ -414,19 +338,16 @@ export class PresenceWorld implements World {
    * 前台窗口变化。call / ambient 走原来的投递；digest 只进账本（段落已在 onTick 里封口）；
    * off 只报「本次运行第一次见到的程序」一行（不叫醒），别的只进账本。
    */
-  private onSwitch(cur: SensorWindow, prev: SensorWindow, dwellMs: number, now: number, log: Logger): void {
+  private onSwitch(cur: SensorWindow, prev: SensorWindow, dwellMs: number, now: number, fresh: boolean): void {
     if (this.delivery === 'digest') return;
     const line = renderSwitch(cur, prev, dwellMs, now);
     if (this.delivery === 'off') {
-      const key = exeKey(cur);
-      const fresh = key !== '' && !this.seenExe.has(key);
-      this.seenExe.add(key);
       if (fresh) {
         void this.emit('presence.switched', `${line}（本次运行第一次见到这个程序）`, 'piggyback');
       }
       return;
     }
-    this.deliver(line, log);
+    this.deliver(line);
   }
 
   // ——— 账本（digest / off 两挡共用） ———
@@ -537,7 +458,7 @@ export class PresenceWorld implements World {
   // ——— 投递 ———
 
   /** 一条变化按当前姿势走：call 进合并窗，ambient 进攒批。 */
-  private deliver(text: string, _log: Logger): void {
+  private deliver(text: string): void {
     if (this.delivery === 'call') {
       this.pendingSwitchLines.push(text);
       if (!this.switchTimer) {
@@ -723,32 +644,16 @@ export class PresenceWorld implements World {
   }
 
   private async takeScreenshot(args: Record<string, unknown>): Promise<ToolOutcome> {
-    // 优先级:区域（width+height）→ 指定窗口 hwnd → target（默认前台）。
-    // 默认前台而不是全屏:整屏拼图既多暴露又多像素，而她真正要看的多半就是当前那个窗口。
-    let target: ScreenshotTarget;
-    const wantsRegion = args.width !== undefined || args.height !== undefined;
-    if (wantsRegion) {
-      const region = parseRegion(args);
-      if (typeof region === 'string') return fail(region);
-      target = { target: 'region', region };
-    } else if (typeof args.hwnd === 'number' && Number.isFinite(args.hwnd) && args.hwnd > 0) {
-      target = { target: 'window', hwnd: args.hwnd };
-    } else if (args.target === 'full') {
-      target = { target: 'full' };
-    } else {
-      target = { target: 'foreground' };
-    }
+    const request = parseScreenshotRequest(args);
+    if (typeof request === 'string') return fail(request);
+    const { target, options } = request;
 
     let result: ScreenshotResult;
     try {
-      const wantsGrid = args.grid === true;
-      const wantsCursor = args.cursor !== false;
       const capture = this.opts.capture ?? ((t: ScreenshotTarget, o?: CaptureOptions) => captureScreenshot(t, CAPTURE_TIMEOUT_MS, o));
-      result = await capture(target, { grid: wantsGrid, cursor: wantsCursor });
+      result = await capture(target, options);
     } catch (err) {
-      const hint =
-        target.target === 'foreground' ? '（不想截前台、就想硬截一下屏幕的话，传 target:"full"。）' : '';
-      return fail(`截不了：${describe(err)}${hint}`);
+      return fail(`截不了：${describe(err)}。可先用 presence_windows 核对目标，不要自动扩大截图范围。`);
     }
 
     this.shotCount += 1;
@@ -803,7 +708,7 @@ export class PresenceWorld implements World {
 
     lines.push(
       '这张图是临时的：它会一直跟着你的上下文走，每一轮请求都重发一遍，直到被挤出去；' +
-        '看完要紧的东西就写成文字，图掉了你手里还有那行字。',
+        '如需保留结果，只用文字记录完成任务所需的信息；文字不会移除图片。',
     );
     if (this.shotCount > 1) {
       lines.push(`（这是本次运行第 ${this.shotCount} 张。想接着看他在干什么，用 presence_windows 更省。）`);
@@ -838,8 +743,8 @@ export class PresenceWorld implements World {
     }
     let minutes = this.digestMinutes;
     if (args.minutes !== undefined) {
-      if (typeof args.minutes !== 'number' || !Number.isFinite(args.minutes) || args.minutes <= 0) {
-        return fail(`minutes 要是正数（分钟），收到的是 ${JSON.stringify(args.minutes)}。`);
+      if (typeof args.minutes !== 'number' || !Number.isFinite(args.minutes) || args.minutes < MIN_DIGEST_MINUTES || args.minutes > MAX_DIGEST_MINUTES) {
+        return fail(`minutes 要介于 1 秒和 ${MAX_DIGEST_MINUTES} 分钟之间（参数按分钟填写）。`);
       }
       minutes = args.minutes;
     }
@@ -853,7 +758,6 @@ export class PresenceWorld implements World {
       // 周期改了：先把已攒的按旧周期结账投出（不丢账），再按新周期走。
       this.digestMinutes = minutes;
       await this.flushDigest('piggyback');
-      this.armDigestTimer();
       return { text: `压缩周期改成每 ${fmtMinutes(minutes)}。刚才攒的那点已按旧周期结账投出（不叫醒），新一轮从现在算。` };
     }
 
@@ -863,8 +767,9 @@ export class PresenceWorld implements World {
     const now = Date.now();
 
     // 旧账按旧姿势结掉，不丢账；切到 digest / off 前先把 call / ambient 攒的批也投掉。
+    let closingDigest: Promise<void> | undefined;
     if (prev === 'digest') {
-      await this.flushDigest('piggyback');
+      closingDigest = this.flushDigest('piggyback');
     } else if (prev === 'off') {
       // 不主动投，但保存成可按需读取的记录，切挡不丢掉这份时间线。
       this.takeLedger(now);
@@ -873,10 +778,11 @@ export class PresenceWorld implements World {
       this.ambientLines.push(...this.pendingSwitchLines);
       this.pendingSwitchLines = [];
     }
-    if (mode === 'digest' || mode === 'off') await this.flushAmbient('piggyback');
-
+    // 改挡时不留一个没有计时器的旧批。call 可立即叫醒，其余挡一律随下轮投递。
+    const closingActivity = this.flushAmbient(mode === 'call' ? 'flush' : 'piggyback');
     this.digestMinutes = minutes;
     this.armDelivery(mode, now);
+    const [, batchCount] = await Promise.all([closingDigest, closingActivity]);
 
     if (mode === 'digest') {
       return {
@@ -895,12 +801,11 @@ export class PresenceWorld implements World {
       };
     }
     if (mode === 'call') {
-      const n = await this.flushAmbient('flush');
       return {
         text:
           '已切到 call：窗口变化当场投、会叫醒你，3 秒内的连续变化并成一条。' +
           '「回来」照旧要离开够久才叫醒（门槛是配置里的「回来叫醒门槛」）。' +
-          (n > 0 ? `攒下的 ${n} 条已一并立即投出。` : ''),
+          (batchCount > 0 ? `攒下的 ${batchCount} 条已一并立即投出。` : ''),
       };
     }
     return {
